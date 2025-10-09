@@ -16,6 +16,8 @@ struct sid_sidchip;
 struct sid_cpu_state;
 
 typedef void (*sid_execution_trace_fn)(void *context,
+                                       uint16_t pc,
+                                       uint8_t opcode,
                                        const struct sid_cpu_state *state,
                                        uint32_t cycles_consumed);
 

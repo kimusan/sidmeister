@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <inttypes.h>
 
 #include "sidmeister/audio_backend.h"
 #include "sidmeister/cia.h"
@@ -59,6 +60,15 @@ struct sid_player {
     double timing_rate_hz;
     enum sid_player_clock_mode clock_mode;
     bool clock_forced;
+    bool trace_enabled;
+    FILE *trace_file;
+    bool trace_close;
+    void (*trace_callback)(uint16_t pc,
+                           uint8_t opcode,
+                           const struct sid_cpu_state *state,
+                           uint32_t cycles,
+                           void *context);
+    void *trace_context;
     double voice_levels[SID_SID_VOICE_COUNT];
     double mix_level;
     double last_frame_cycles;
@@ -83,6 +93,16 @@ static uint64_t sid_player_monotonic_time_ns(void);
 static void sid_player_run_cycles(struct sid_player *player, uint32_t cycles);
 static void sid_player_load_rom_assets(struct sid_player *player);
 static void sid_player_refresh_levels(struct sid_player *player);
+static void sid_player_trace_adapter(void *context,
+                                     uint16_t pc,
+                                     uint8_t opcode,
+                                     const struct sid_cpu_state *state,
+                                     uint32_t cycles);
+static void sid_player_trace_file(uint16_t pc,
+                                  uint8_t opcode,
+                                  const struct sid_cpu_state *state,
+                                  uint32_t cycles,
+                                  void *context);
 
 static inline void sid_player_mem_write(struct sid_player *player, uint16_t address, uint8_t value)
 {

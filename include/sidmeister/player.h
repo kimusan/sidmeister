@@ -9,6 +9,7 @@
 
 struct sid_playlist_entry;
 struct audio_backend;
+struct sid_cpu_state;
 
 struct sid_player;
 
@@ -35,6 +36,9 @@ struct sid_player_config {
     uint32_t channels;
     bool enable_audio;
     enum sid_player_clock_mode clock_mode;
+    void (*trace_callback)(uint16_t pc, uint8_t opcode, const struct sid_cpu_state *state, uint32_t cycles, void *context);
+    void *trace_context;
+    bool trace_close;
 };
 
 int sid_player_create(const struct sid_player_config *config, struct sid_player **out_player);

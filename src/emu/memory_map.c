@@ -5,6 +5,10 @@
 #include "sidmeister/memory.h"
 #include "sidmeister/memory_map.h"
 
+#define SID_COLOR_RAM_START 0xD800u
+#define SID_COLOR_RAM_END   0xDBFFu
+#define SID_COLOR_RAM_SIZE  (SID_COLOR_RAM_END - SID_COLOR_RAM_START + 1u)
+
 struct sid_memory_map {
     struct sid_memory_bus *bus;
     uint8_t *basic_rom;
@@ -24,7 +28,14 @@ struct sid_memory_map {
     uint8_t port_input;
 
     struct sid_cpu_port_interface port_if;
+    uint8_t color_ram[SID_COLOR_RAM_SIZE];
+    uint8_t color_open_bus;
+    bool color_mapped;
 };
+
+static uint8_t sid_memory_map_color_read(void *context, uint16_t address);
+static void sid_memory_map_color_write(void *context, uint16_t address, uint8_t value);
+static void sid_memory_map_refresh_color(struct sid_memory_map *map);
 
 static uint8_t sid_memory_map_effective_bit(uint8_t data, uint8_t ddr, uint8_t input, uint8_t mask)
 {
@@ -72,6 +83,8 @@ static void sid_memory_map_apply(struct sid_memory_map *map)
         sid_memory_unmap(map->bus, 0xD000u, 0xDFFFu);
         map->char_mapped = false;
     }
+
+    sid_memory_map_refresh_color(map);
 }
 
 static void sid_memory_map_port_write(void *context, uint8_t data, uint8_t ddr)
@@ -86,6 +99,55 @@ static uint8_t sid_memory_map_port_read(void *context)
 {
     struct sid_memory_map *map = context;
     return map->port_input;
+}
+
+static uint8_t sid_memory_map_color_read(void *context, uint16_t address)
+{
+    struct sid_memory_map *map = context;
+    if (!map || address < SID_COLOR_RAM_START || address > SID_COLOR_RAM_END) {
+        return 0xFFu;
+    }
+
+    size_t offset = (size_t)(address - SID_COLOR_RAM_START);
+    uint8_t nibble = map->color_ram[offset] & 0x0Fu;
+    return (uint8_t)(map->color_open_bus | nibble);
+}
+
+static void sid_memory_map_color_write(void *context, uint16_t address, uint8_t value)
+{
+    struct sid_memory_map *map = context;
+    if (!map || address < SID_COLOR_RAM_START || address > SID_COLOR_RAM_END) {
+        return;
+    }
+
+    size_t offset = (size_t)(address - SID_COLOR_RAM_START);
+    map->color_ram[offset] = (uint8_t)(value & 0x0Fu);
+    map->color_open_bus = (uint8_t)(value & 0xF0u);
+}
+
+static void sid_memory_map_refresh_color(struct sid_memory_map *map)
+{
+    if (!map || !map->bus) {
+        return;
+    }
+
+    if (map->color_mapped) {
+        sid_memory_unmap(map->bus, SID_COLOR_RAM_START, SID_COLOR_RAM_END);
+        map->color_mapped = false;
+    }
+
+    struct sid_memory_callbacks callbacks = {
+        .read = sid_memory_map_color_read,
+        .write = sid_memory_map_color_write,
+        .context = map,
+    };
+
+    if (sid_memory_map_callbacks(map->bus,
+                                 SID_COLOR_RAM_START,
+                                 SID_COLOR_RAM_END,
+                                 &callbacks) == 0) {
+        map->color_mapped = true;
+    }
 }
 
 int sid_memory_map_create(const struct sid_memory_map_config *config,
@@ -140,6 +202,10 @@ int sid_memory_map_create(const struct sid_memory_map_config *config,
     map->port_if.read = sid_memory_map_port_read;
     map->port_if.context = map;
 
+    memset(map->color_ram, 0x00, sizeof(map->color_ram));
+    map->color_open_bus = 0xF0u;
+    map->color_mapped = false;
+
     sid_memory_map_apply(map);
 
     *out_map = map;
@@ -160,6 +226,9 @@ void sid_memory_map_destroy(struct sid_memory_map *map)
     }
     if (map->char_mapped) {
         sid_memory_unmap(map->bus, 0xD000u, 0xDFFFu);
+    }
+    if (map->color_mapped) {
+        sid_memory_unmap(map->bus, SID_COLOR_RAM_START, SID_COLOR_RAM_END);
     }
 
     free(map->basic_rom);
