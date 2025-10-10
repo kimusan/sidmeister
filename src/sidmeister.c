@@ -104,6 +104,9 @@ static void print_usage(const char *program)
     fprintf(stderr, "  --music <dir>    Set directory to scan for SID files (default: ./music)\n");
     fprintf(stderr, "  --pal            Force PAL clock speed (50 Hz) regardless of SID header\n");
     fprintf(stderr, "  --ntsc           Force NTSC clock speed (60 Hz) regardless of SID header\n");
+    fprintf(stderr, "  --trace-log <f>  Prepare CPU trace log file (toggle with 'T' in the TUI)\n");
+    fprintf(stderr, "  --trace-enable   Start with CPU tracing enabled (defaults to ./sid_trace.log)\n");
+    fprintf(stderr, "  --trace-append   Append to the trace log instead of truncating\n");
     fprintf(stderr, "  --test-tone      Play a short ALSA test tone and exit\n");
     fprintf(stderr, "  --help           Show this help message\n");
 }
@@ -115,6 +118,9 @@ int main(int argc, char **argv)
     bool run_tone = false;
     const char *music_dir = "./music";
     enum sid_player_clock_mode forced_clock = SID_PLAYER_CLOCK_AUTO;
+    const char *trace_log_path = NULL;
+    bool trace_start_enabled = false;
+    bool trace_append = false;
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -139,6 +145,17 @@ int main(int argc, char **argv)
                 return 1;
             }
             forced_clock = SID_PLAYER_CLOCK_FORCE_NTSC;
+        } else if (strcmp(arg, "--trace-log") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--trace-log requires a file path argument.\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            trace_log_path = argv[++i];
+        } else if (strcmp(arg, "--trace-enable") == 0) {
+            trace_start_enabled = true;
+        } else if (strcmp(arg, "--trace-append") == 0) {
+            trace_append = true;
         } else if (strcmp(arg, "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -178,6 +195,23 @@ int main(int argc, char **argv)
         fprintf(stderr, "Failed to create SID player controller.\n");
         sid_playlist_destroy(playlist);
         return 1;
+    }
+
+    const char *resolved_trace_path = trace_log_path;
+    if (trace_start_enabled && !resolved_trace_path) {
+        resolved_trace_path = "./sid_trace.log";
+    }
+    if (resolved_trace_path) {
+        if (sid_player_set_trace_file(player, resolved_trace_path, trace_append, trace_start_enabled) != 0) {
+            fprintf(stderr, "Failed to prepare trace log at '%s'.\n", resolved_trace_path);
+        } else {
+            const char *dest = sid_player_trace_destination(player);
+            fprintf(stdout,
+                    "Trace log ready at %s (%s, %s mode). Press 'T' in the TUI to toggle.\n",
+                    dest ? dest : resolved_trace_path,
+                    trace_start_enabled ? "enabled" : "disabled",
+                    trace_append ? "append" : "overwrite");
+        }
     }
 
     struct sid_tui_config tui_config = {

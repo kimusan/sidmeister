@@ -61,8 +61,10 @@ struct sid_player {
     enum sid_player_clock_mode clock_mode;
     bool clock_forced;
     bool trace_enabled;
+    bool trace_available;
     FILE *trace_file;
     bool trace_close;
+    char *trace_destination;
     void (*trace_callback)(uint16_t pc,
                            uint8_t opcode,
                            const struct sid_cpu_state *state,
@@ -154,6 +156,55 @@ static uint64_t sid_player_monotonic_time_ns(void)
         return 0;
     }
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void sid_player_trace_file(uint16_t pc,
+                                  uint8_t opcode,
+                                  const struct sid_cpu_state *state,
+                                  uint32_t cycles,
+                                  void *context)
+{
+    FILE *fp = context;
+    if (!fp) {
+        return;
+    }
+
+    if (!state) {
+        fprintf(fp, "%04X  %02X  cycles=%" PRIu32 " (no state)\n", pc, opcode, cycles);
+    } else {
+        fprintf(fp,
+                "%04X  %02X  A:%02X X:%02X Y:%02X SP:%02X P:%02X  CYC:%" PRIu64 " (+%" PRIu32 ")\n",
+                pc,
+                opcode,
+                state->a,
+                state->x,
+                state->y,
+                state->sp,
+                state->status,
+                (uint64_t)state->cycles,
+                cycles);
+    }
+    fflush(fp);
+}
+
+static void sid_player_trace_adapter(void *context,
+                                     uint16_t pc,
+                                     uint8_t opcode,
+                                     const struct sid_cpu_state *state,
+                                     uint32_t cycles)
+{
+    struct sid_player *player = context;
+    if (!player || !player->trace_enabled) {
+        return;
+    }
+
+    if (player->trace_callback) {
+        player->trace_callback(pc, opcode, state, cycles, player->trace_context);
+    }
+
+    if (player->trace_file) {
+        sid_player_trace_file(pc, opcode, state, cycles, player->trace_file);
+    }
 }
 
 static uint8_t *sid_player_load_rom_file(const char *path, size_t expected_size, size_t *out_size)
@@ -522,6 +573,21 @@ int sid_player_create(const struct sid_player_config *config, struct sid_player 
     player->play_cycle_accumulator = 0.0;
     player->play_speed = 1.0;
     player->fast_forward = false;
+    player->trace_callback = config->trace_callback;
+    player->trace_context = config->trace_context;
+    player->trace_close = config->trace_close;
+    player->trace_file = NULL;
+    player->trace_destination = NULL;
+    player->trace_enabled = false;
+    player->trace_available = false;
+    if (player->trace_callback) {
+        player->trace_available = true;
+        player->trace_enabled = true;
+    } else if (config->trace_context) {
+        player->trace_file = (FILE *)config->trace_context;
+        player->trace_available = true;
+        player->trace_enabled = true;
+    }
     player->init_ran = false;
     player->play_ready = false;
     player->is_ntsc = false;
@@ -634,7 +700,14 @@ int sid_player_create(const struct sid_player_config *config, struct sid_player 
         .sid = player->sid,
         .clock_hz = player->clock_hz,
         .sample_rate = player->config.sample_rate ? player->config.sample_rate : 44100,
+        .trace_callback = NULL,
+        .trace_context = NULL,
     };
+
+    if (player->trace_enabled) {
+        exec_config.trace_callback = sid_player_trace_adapter;
+        exec_config.trace_context = player;
+    }
 
     if (sid_execution_create(&exec_config, &player->execution) != 0) {
         sid_player_destroy(player);
@@ -699,6 +772,10 @@ void sid_player_destroy(struct sid_player *player)
     free(player->char_rom);
     free(player->current_path);
     free(player->tune_buffer);
+    if (player->trace_file && player->trace_close) {
+        fclose(player->trace_file);
+    }
+    free(player->trace_destination);
     free(player);
 }
 
@@ -1210,4 +1287,101 @@ void sid_player_poll(struct sid_player *player)
     player->cycle_accumulator -= (double)cycles_to_run;
 
     sid_player_run_cycles(player, cycles_to_run);
+}
+
+bool sid_player_trace_supported(const struct sid_player *player)
+{
+    if (!player) {
+        return false;
+    }
+    return (player->trace_callback != NULL) || (player->trace_file != NULL);
+}
+
+bool sid_player_trace_enabled(const struct sid_player *player)
+{
+    if (!player) {
+        return false;
+    }
+    return player->trace_enabled;
+}
+
+const char *sid_player_trace_destination(const struct sid_player *player)
+{
+    if (!player) {
+        return NULL;
+    }
+    return player->trace_destination;
+}
+
+int sid_player_set_trace_enabled(struct sid_player *player, bool enable)
+{
+    if (!player) {
+        return -1;
+    }
+
+    bool has_sink = (player->trace_callback != NULL) || (player->trace_file != NULL);
+    player->trace_available = has_sink;
+
+    if (!has_sink) {
+        player->trace_enabled = false;
+        if (player->execution) {
+            sid_execution_set_trace(player->execution, NULL, NULL);
+        }
+        return -1;
+    }
+
+    if (player->trace_enabled == enable) {
+        return 0;
+    }
+
+    player->trace_enabled = enable;
+    if (player->execution) {
+        sid_execution_set_trace(player->execution,
+                                enable ? sid_player_trace_adapter : NULL,
+                                enable ? player : NULL);
+    }
+    return 0;
+}
+
+int sid_player_set_trace_file(struct sid_player *player,
+                              const char *path,
+                              bool append,
+                              bool enable)
+{
+    if (!player || !path || path[0] == '\0') {
+        return -1;
+    }
+
+    FILE *fp = fopen(path, append ? "a" : "w");
+    if (!fp) {
+        return -1;
+    }
+
+    char *dup = sid_player_strdup(path);
+    if (!dup) {
+        fclose(fp);
+        return -1;
+    }
+
+    if (player->trace_file && player->trace_close) {
+        fclose(player->trace_file);
+    }
+
+    player->trace_file = fp;
+    player->trace_close = true;
+    free(player->trace_destination);
+    player->trace_destination = dup;
+
+    int rc = sid_player_set_trace_enabled(player, enable);
+    if (rc != 0) {
+        if (player->trace_file && player->trace_close) {
+            fclose(player->trace_file);
+        }
+        player->trace_file = NULL;
+        player->trace_close = false;
+        free(player->trace_destination);
+        player->trace_destination = NULL;
+        return rc;
+    }
+    return 0;
 }

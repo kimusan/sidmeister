@@ -69,5 +69,10 @@ double sid_player_mix_level(const struct sid_player *player);
 int sid_player_set_fast_forward(struct sid_player *player, bool enable);
 int sid_player_restart(struct sid_player *player);
 void sid_player_poll(struct sid_player *player);
+bool sid_player_trace_supported(const struct sid_player *player);
+bool sid_player_trace_enabled(const struct sid_player *player);
+const char *sid_player_trace_destination(const struct sid_player *player);
+int sid_player_set_trace_enabled(struct sid_player *player, bool enable);
+int sid_player_set_trace_file(struct sid_player *player, const char *path, bool append, bool enable);
 
 #endif /* SIDMEISTER_PLAYER_H */

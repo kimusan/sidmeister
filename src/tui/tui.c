@@ -369,6 +369,7 @@ static void sid_tui_render_info(struct sid_tui *tui,
   char line_subtunes[256];
   char line_playback[128];
   char line_speed[128];
+  char line_trace[256];
   char line_elapsed[64];
   char line_clock[64];
   char line_timing[64];
@@ -448,6 +449,22 @@ static void sid_tui_render_info(struct sid_tui *tui,
   snprintf(line_speed, sizeof(line_speed), "Speed  : %.1fx%s", speed_factor,
            fast ? " (fast)" : "");
 
+  bool trace_supported = player && sid_player_trace_supported(player);
+  if (!trace_supported) {
+    snprintf(line_trace, sizeof(line_trace),
+             "Trace   : unavailable (launch with --trace-log <path>)");
+  } else {
+    bool trace_on = sid_player_trace_enabled(player);
+    const char *trace_dest = sid_player_trace_destination(player);
+    if (trace_dest && trace_dest[0] != '\0') {
+      snprintf(line_trace, sizeof(line_trace), "Trace   : %s -> %s",
+               trace_on ? "On" : "Off", trace_dest);
+    } else {
+      snprintf(line_trace, sizeof(line_trace), "Trace   : %s",
+               trace_on ? "On" : "Off");
+    }
+  }
+
   if (player && showing_active_tune) {
     double elapsed = sid_player_elapsed_seconds(player);
     int minutes = (int)(elapsed / 60.0);
@@ -511,9 +528,10 @@ static void sid_tui_render_info(struct sid_tui *tui,
 
   const char *lines[] = {
       line_title,  line_format,   line_status,   line_playback,
-      line_speed,  line_frame,    line_subtunes, line_elapsed,
-      line_timing, line_clock,    line_cpu,      line_relocation,
-      line_author, line_released, line_file,     line_search,
+      line_speed,  line_trace,    line_frame,    line_subtunes,
+      line_elapsed, line_timing,  line_clock,    line_cpu,
+      line_relocation, line_author, line_released, line_file,
+      line_search,
   };
 
   size_t line_count = sizeof(lines) / sizeof(lines[0]);
@@ -750,7 +768,7 @@ static void sid_tui_render_footer(struct sid_tui *tui,
   sid_tui_print_line(
       layout->footer_row, cols,
       "[Arrows] Navigate  [Enter/Space] Play/Pause  [< > or Left/Right] "
-      "Subtune  [F] Fast  [R] Restart  [Bksp] Clear  [q] Quit");
+      "Subtune  [F] Fast  [R] Restart  [T] Trace  [Bksp] Clear  [q] Quit");
 }
 
 static void sid_tui_render_header(const struct sid_tui_layout *layout,
@@ -988,6 +1006,27 @@ static void sid_tui_handle_character(struct sid_tui *tui, int ch,
       }
     }
     break;
+  case 't':
+  case 'T':
+    if (tui->config.player) {
+      bool enable = !sid_player_trace_enabled(tui->config.player);
+      if (sid_player_set_trace_enabled(tui->config.player, enable) == 0) {
+        const char *dest = sid_player_trace_destination(tui->config.player);
+        if (enable) {
+          if (dest && dest[0] != '\0') {
+            sid_tui_set_status(tui, "Trace enabled -> %s", dest);
+          } else {
+            sid_tui_set_status(tui, "Trace enabled.");
+          }
+        } else {
+          sid_tui_set_status(tui, "Trace disabled.");
+        }
+      } else {
+        sid_tui_set_status(
+            tui, "Trace unavailable. Launch with --trace-log <path>.");
+      }
+    }
+    break;
   case '\t':
     sid_tui_set_status(tui,
                        "Use text input to filter titles. Backspace clears.");
@@ -1000,7 +1039,7 @@ static void sid_tui_handle_character(struct sid_tui *tui, int ch,
   }
 
   if (isprint(ch) && ch != ' ' && ch != '>' && ch != '<' && ch != 'F' &&
-      ch != 'R') {
+      ch != 'R' && ch != 't' && ch != 'T') {
     size_t len = strlen(tui->search);
     if (len + 1 < sizeof(tui->search)) {
       tui->search[len] = (char)ch;

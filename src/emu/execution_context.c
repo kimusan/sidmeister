@@ -7,6 +7,7 @@
 #include "sidmeister/cia.h"
 #include "sidmeister/cpu_6510.h"
 #include "sidmeister/execution_context.h"
+#include "sidmeister/memory.h"
 #include "sidmeister/sid_chip.h"
 
 struct sid_execution_context {
@@ -144,6 +145,19 @@ uint32_t sid_execution_step_instruction(struct sid_execution_context *ctx)
         return 0;
     }
 
+    bool emit_trace = ctx->trace_callback != NULL;
+    uint16_t trace_pc = 0;
+    uint8_t trace_opcode = 0;
+
+    if (emit_trace) {
+        struct sid_cpu_state before;
+        sid_cpu_get_state(ctx->config.cpu, &before);
+        trace_pc = before.pc;
+        if (ctx->config.memory) {
+            trace_opcode = sid_memory_read(ctx->config.memory, trace_pc);
+        }
+    }
+
     uint32_t consumed = sid_cpu_step_instruction(ctx->config.cpu);
     if (consumed == 0) {
         return 0;
@@ -175,10 +189,10 @@ uint32_t sid_execution_step_instruction(struct sid_execution_context *ctx)
 
     sid_execution_update_cycles(ctx, consumed);
 
-    if (ctx->trace_callback) {
+    if (emit_trace) {
         struct sid_cpu_state state;
         sid_cpu_get_state(ctx->config.cpu, &state);
-        ctx->trace_callback(ctx->trace_context, &state, consumed);
+        ctx->trace_callback(ctx->trace_context, trace_pc, trace_opcode, &state, consumed);
     }
 
     return consumed;
