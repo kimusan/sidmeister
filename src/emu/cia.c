@@ -213,12 +213,13 @@ static uint8_t sid_cia_read_register(struct sid_cia *cia, uint8_t reg)
         cia->tod_latched = false;
         return value;
     }
-    case 0x0C: { /* ICR */
+    case 0x0C:
+        return 0; /* Serial Shift Register — not implemented */
+    case 0x0D: { /* ICR: read pending flags and clear */
         uint8_t status = cia->interrupt_status;
         cia->interrupt_status = 0;
         return status;
     }
-    case 0x0D: return cia->interrupt_mask | 0x80u;
     case 0x0E: return cia->cra;
     case 0x0F: return cia->crb;
     default:
@@ -276,14 +277,14 @@ static void sid_cia_write_register(struct sid_cia *cia, uint8_t reg, uint8_t val
         cia->tod_running = true;
         break;
     case 0x0C:
+        /* Serial Shift Register — not implemented */
+        break;
+    case 0x0D: /* ICR: set or clear interrupt mask */
         if (value & 0x80u) {
             cia->interrupt_mask |= (value & 0x1Fu);
         } else {
             cia->interrupt_mask &= (uint8_t)~(value & 0x1Fu);
         }
-        break;
-    case 0x0D:
-        /* Serial data not implemented */
         break;
     case 0x0E:
         cia->cra = value;

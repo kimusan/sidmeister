@@ -363,49 +363,68 @@ static uint16_t sid_player_write_play_stub(struct sid_player *player)
     uint16_t play_addr = player->metadata.play_address;
 
     if (player->metadata.type == SID_TUNE_TYPE_RSID) {
-        /* RSID files always have play_address=0 in the header; the actual
-           play routine is installed at the user IRQ vector $0314/$0315 by
-           the tune's init code. */
-        if (play_addr == 0) {
-            play_addr = (uint16_t)(sid_player_mem_read(player, 0x0314u) |
-                                   ((uint16_t)sid_player_mem_read(player, 0x0315u) << 8));
-        }
-        /* Some tunes bypass the kernal dispatcher and write directly to the
-           hardware IRQ/BRK vector at $FFFE/$FFFF.  Read from the underlying
-           RAM so the check works even when kernal ROM is mapped over those
-           addresses. */
-        if (play_addr == 0) {
-            const uint8_t *ram = sid_memory_data(player->memory);
-            if (ram) {
-                play_addr = (uint16_t)(ram[0xFFFEu] | ((uint16_t)ram[0xFFFFu] << 8));
-            }
-        }
+        /* When the kernal is loaded ($FFFF reads into $E000-$FFFF), simulate
+           a hardware IRQ: push a 3-byte fake frame (PCH, PCL, P) then jump
+           through the kernal's own IRQ vector at $FFFE/$FFFF.  The kernal
+           entry saves A/X/Y, dispatches to $0314/$0315, and its cleanup path
+           ($EA7E: PLA×3 + RTI) correctly unwinds back to our done sentinel
+           regardless of how the play routine returns (JMP $EA31, JMP $EA7E,
+           or RTI through kernal restore code).
+           Without kernal (IRQ vector not in $E000-$FFFF range), fall back to
+           the old direct-call path using whatever address init installed at
+           $0314/$0315. */
+        uint8_t irq_hi = sid_player_mem_read(player, 0xFFFFu);
+        bool have_kernal = (irq_hi >= 0xE0u);
 
-        /* RSID play routines return via RTI, not RTS.  Push a fake IRQ
-           frame (return-PC + status) so RTI unwinds to our RTS sentinel.
-           Layout ($FFEC, 12 bytes):
-             A9 hi   LDA #hi(done)
-             48      PHA
-             A9 lo   LDA #lo(done)
-             48      PHA
-             08      PHP
-             78      SEI
-             4C lo hi JMP play_addr
-             60      RTS  <- done / runner sentinel
-        */
-        uint16_t done_addr = (uint16_t)(addr + 11u);
-        sid_player_mem_write(player, addr++, 0xA9u);
-        sid_player_mem_write(player, addr++, (uint8_t)(done_addr >> 8));
-        sid_player_mem_write(player, addr++, 0x48u); /* PHA */
-        sid_player_mem_write(player, addr++, 0xA9u);
-        sid_player_mem_write(player, addr++, (uint8_t)(done_addr & 0xFFu));
-        sid_player_mem_write(player, addr++, 0x48u); /* PHA */
-        sid_player_mem_write(player, addr++, 0x08u); /* PHP */
-        sid_player_mem_write(player, addr++, 0x78u); /* SEI */
-        sid_player_mem_write(player, addr++, 0x4Cu); /* JMP abs */
-        sid_player_mem_write(player, addr++, (uint8_t)(play_addr & 0xFFu));
-        sid_player_mem_write(player, addr++, (uint8_t)(play_addr >> 8));
-        sid_player_mem_write(player, addr++, 0x60u); /* RTS (done) */
+        if (have_kernal && play_addr == 0) {
+            /* Hardware IRQ frame simulation (13 bytes total):
+                 LDA #hi(done) / PHA
+                 LDA #lo(done) / PHA
+                 LDA #$04      / PHA   ; P_fake: I=1, no BRK
+                 JMP ($FFFE)           ; enter kernal IRQ handler
+                 RTS                   ; done sentinel
+            */
+            uint16_t done_addr = (uint16_t)(SID_PLAYER_PLAY_STUB_ADDR + 12u);
+            sid_player_mem_write(player, addr++, 0xA9u);
+            sid_player_mem_write(player, addr++, (uint8_t)(done_addr >> 8));
+            sid_player_mem_write(player, addr++, 0x48u);
+            sid_player_mem_write(player, addr++, 0xA9u);
+            sid_player_mem_write(player, addr++, (uint8_t)(done_addr & 0xFFu));
+            sid_player_mem_write(player, addr++, 0x48u);
+            sid_player_mem_write(player, addr++, 0xA9u);
+            sid_player_mem_write(player, addr++, 0x04u); /* P_fake */
+            sid_player_mem_write(player, addr++, 0x48u);
+            sid_player_mem_write(player, addr++, 0x6Cu); /* JMP ($FFFE) */
+            sid_player_mem_write(player, addr++, 0xFEu);
+            sid_player_mem_write(player, addr++, 0xFFu);
+            sid_player_mem_write(player, addr++, 0x60u); /* RTS (done) */
+        } else {
+            /* No kernal: read play address from $0314/$0315, push a direct
+               RTI frame, and jump there. */
+            if (play_addr == 0) {
+                play_addr = (uint16_t)(sid_player_mem_read(player, 0x0314u) |
+                                       ((uint16_t)sid_player_mem_read(player, 0x0315u) << 8));
+            }
+            if (play_addr == 0) {
+                const uint8_t *ram = sid_memory_data(player->memory);
+                if (ram) {
+                    play_addr = (uint16_t)(ram[0xFFFEu] | ((uint16_t)ram[0xFFFFu] << 8));
+                }
+            }
+            uint16_t done_addr = (uint16_t)(addr + 11u);
+            sid_player_mem_write(player, addr++, 0xA9u);
+            sid_player_mem_write(player, addr++, (uint8_t)(done_addr >> 8));
+            sid_player_mem_write(player, addr++, 0x48u);
+            sid_player_mem_write(player, addr++, 0xA9u);
+            sid_player_mem_write(player, addr++, (uint8_t)(done_addr & 0xFFu));
+            sid_player_mem_write(player, addr++, 0x48u);
+            sid_player_mem_write(player, addr++, 0x08u); /* PHP */
+            sid_player_mem_write(player, addr++, 0x78u); /* SEI */
+            sid_player_mem_write(player, addr++, 0x4Cu);
+            sid_player_mem_write(player, addr++, (uint8_t)(play_addr & 0xFFu));
+            sid_player_mem_write(player, addr++, (uint8_t)(play_addr >> 8));
+            sid_player_mem_write(player, addr++, 0x60u);
+        }
     } else {
         sid_player_mem_write(player, addr++, 0x20); /* JSR play */
         sid_player_mem_write(player, addr++, (uint8_t)(play_addr & 0xFFu));
