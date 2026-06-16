@@ -276,13 +276,15 @@ static void sid_voice_step(struct sid_sidchip *sid, size_t index)
 
     sid_voice_handle_gate(voice);
 
+    uint32_t old_phase = voice->phase;
+
     if (voice->control & SID_TRIG_RESET_BIT) {
+        /* Test bit freezes the oscillator at 0; LFSR is held reset. */
         voice->phase = 0;
         voice->noise_lfsr = 0x7FFFFF;
+    } else {
+        voice->phase = (old_phase + (uint32_t)voice->freq) & SID_PHASE_MASK;
     }
-
-    uint32_t increment = (uint32_t)voice->freq;
-    voice->phase = (voice->phase + increment) & SID_PHASE_MASK;
 
     if ((voice->control & 0x02u) != 0) {
         uint32_t src_phase = sync_voice->phase;
@@ -295,7 +297,10 @@ static void sid_voice_step(struct sid_sidchip *sid, size_t index)
         voice->sync_source_phase = sync_voice->phase;
     }
 
-    if (voice->control & 0x80u) {
+    /* Noise LFSR clocks when bit 19 of the phase accumulator transitions 0→1,
+       matching the oscillator frequency rather than the CPU clock rate. */
+    if ((voice->control & 0x80u) &&
+        (voice->phase & 0x080000u) && !(old_phase & 0x080000u)) {
         uint32_t lfsr = voice->noise_lfsr;
         uint32_t bit23 = (lfsr >> 22) & 0x1;
         uint32_t bit18 = (lfsr >> 17) & 0x1;
@@ -336,7 +341,7 @@ static double sid_sidchip_mix_output(struct sid_sidchip *sid)
     uint8_t volume = sid->filter_mode_vol & 0x0Fu;
     double vol_scale = (double)volume / 15.0;
 
-    return mix * vol_scale;
+    return (mix * vol_scale) / (double)SID_VOICE_COUNT;
 }
 
 static void sid_sidchip_push_sample(struct sid_sidchip *sid, float sample)
@@ -414,7 +419,7 @@ static void sid_sidchip_update_rates(struct sid_sidchip *sid, struct sid_voice *
 
 static void sid_sidchip_update_filter(struct sid_sidchip *sid)
 {
-    uint16_t cutoff = ((sid->filter_cutoff_hi & 0x07u) << 8) | sid->filter_cutoff_lo;
+    uint16_t cutoff = ((uint16_t)sid->filter_cutoff_hi << 3) | (sid->filter_cutoff_lo & 0x07u);
     if (cutoff == 0) {
         cutoff = 1;
     }
@@ -690,7 +695,7 @@ void sid_sidchip_write(struct sid_sidchip *sid, uint16_t address, uint8_t value)
         sid_sidchip_update_filter(sid);
         break;
     case 0x16:
-        sid->filter_cutoff_hi = value & 0x07u;
+        sid->filter_cutoff_hi = value;
         sid_sidchip_update_filter(sid);
         break;
     case 0x17:
