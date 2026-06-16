@@ -86,8 +86,12 @@ struct sid_player {
 };
 
 #define SID_PLAYER_CLOCK_HZ_PAL 985248u
-#define SID_PLAYER_INIT_STUB_ADDR 0xFFE0u
-#define SID_PLAYER_PLAY_STUB_ADDR 0xFFECu
+/* Stubs live in the "tape buffer" area ($CF00–$CF1F), which is always RAM
+   regardless of the banking state.  The kernal-ROM region ($E000–$FFFF) must
+   not be used: once kernal ROM is mapped our writes go to underlying RAM but
+   CPU instruction fetches return ROM bytes, making the stubs invisible. */
+#define SID_PLAYER_INIT_STUB_ADDR 0xCF00u
+#define SID_PLAYER_PLAY_STUB_ADDR 0xCF10u
 #define SID_PLAYER_INIT_MAX_CYCLES 200000u
 #define SID_PLAYER_PLAY_MAX_CYCLES 60000u
 
@@ -366,6 +370,16 @@ static uint16_t sid_player_write_play_stub(struct sid_player *player)
             play_addr = (uint16_t)(sid_player_mem_read(player, 0x0314u) |
                                    ((uint16_t)sid_player_mem_read(player, 0x0315u) << 8));
         }
+        /* Some tunes bypass the kernal dispatcher and write directly to the
+           hardware IRQ/BRK vector at $FFFE/$FFFF.  Read from the underlying
+           RAM so the check works even when kernal ROM is mapped over those
+           addresses. */
+        if (play_addr == 0) {
+            const uint8_t *ram = sid_memory_data(player->memory);
+            if (ram) {
+                play_addr = (uint16_t)(ram[0xFFFEu] | ((uint16_t)ram[0xFFFFu] << 8));
+            }
+        }
 
         /* RSID play routines return via RTI, not RTS.  Push a fake IRQ
            frame (return-PC + status) so RTI unwinds to our RTS sentinel.
@@ -450,10 +464,19 @@ static int sid_player_call_init(struct sid_player *player, size_t subtune)
     if (rc != 0 && player->metadata.type == SID_TUNE_TYPE_RSID) {
         /* RSID init routines often call kernal ROM functions.  Without ROM
            loaded the CPU runs off into uninitialized RAM and never returns
-           to the stub.  If init still wrote the user IRQ vector ($0314/$0315)
-           we can recover: the play routine will be found there. */
+           to the stub.  Recover if the init wrote either the kernal user-IRQ
+           vector ($0314/$0315) or the hardware IRQ vector ($FFFE/$FFFF)
+           directly — the play routine will be found at whichever is non-zero.
+           Read $FFFE/$FFFF from underlying RAM so this works even when kernal
+           ROM is mapped over those addresses. */
         uint16_t irq_vec = (uint16_t)(sid_player_mem_read(player, 0x0314u) |
                                       ((uint16_t)sid_player_mem_read(player, 0x0315u) << 8));
+        if (irq_vec == 0) {
+            const uint8_t *ram = sid_memory_data(player->memory);
+            if (ram) {
+                irq_vec = (uint16_t)(ram[0xFFFEu] | ((uint16_t)ram[0xFFFFu] << 8));
+            }
+        }
         if (irq_vec != 0) {
             rc = 0;
         }
