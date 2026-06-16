@@ -62,7 +62,9 @@ static int linux_write_frames(struct linux_audio_impl *impl, const float *data, 
                 }
                 continue;
             } else {
-                fprintf(stderr, "ALSA: write error: %s\n", snd_strerror((int)written));
+                if (atomic_load(&impl->running)) {
+                    fprintf(stderr, "ALSA: write error: %s\n", snd_strerror((int)written));
+                }
                 return -1;
             }
         }

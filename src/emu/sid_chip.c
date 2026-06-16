@@ -281,7 +281,7 @@ static void sid_voice_step(struct sid_sidchip *sid, size_t index)
         voice->noise_lfsr = 0x7FFFFF;
     }
 
-    uint32_t increment = ((uint32_t)voice->freq) << 8;
+    uint32_t increment = (uint32_t)voice->freq;
     voice->phase = (voice->phase + increment) & SID_PHASE_MASK;
 
     if ((voice->control & 0x02u) != 0) {
