@@ -79,6 +79,7 @@ struct sid_player {
     uint16_t play_stub_start;
     uint16_t play_stub_end;
     uint8_t active_subtune;
+    bool rsid_via_cia;
     uint64_t last_poll_ns;
     uint64_t monitor_cycles_accumulated;
     uint64_t monitor_last_ns;
@@ -92,6 +93,10 @@ struct sid_player {
    CPU instruction fetches return ROM bytes, making the stubs invisible. */
 #define SID_PLAYER_INIT_STUB_ADDR 0xCF00u
 #define SID_PLAYER_PLAY_STUB_ADDR 0xCF10u
+/* Parking address ($CF1D–$CF1F): a 3-byte JMP-to-itself placed just past
+   the largest possible play stub ($CF10–$CF1C).  The CPU idles here between
+   stub calls so it cannot execute garbage or corrupt memory. */
+#define SID_PLAYER_PARK_ADDR      0xCF1Du
 #define SID_PLAYER_INIT_MAX_CYCLES 200000u
 #define SID_PLAYER_PLAY_MAX_CYCLES 60000u
 
@@ -457,8 +462,19 @@ static int sid_player_run_stub(struct sid_player *player,
         sid_cpu_get_state(player->cpu, &state);
         uint16_t end_minus_one = (uint16_t)(end - 1u);
         if (state.pc == end_minus_one) {
-            /* Run the trailing RTS so the stub unwinds cleanly. */
+            /* Run the trailing RTS so the stub unwinds cleanly, then park
+               the CPU at a JMP-to-itself loop.  Without parking, the CPU
+               starts executing random RAM bytes (often BRK, which pushes
+               to the stack repeatedly and corrupts music data). */
             sid_execution_step_instruction(player->execution);
+            sid_player_mem_write(player, SID_PLAYER_PARK_ADDR, 0x4Cu);
+            sid_player_mem_write(player, SID_PLAYER_PARK_ADDR + 1u,
+                                 (uint8_t)(SID_PLAYER_PARK_ADDR & 0xFFu));
+            sid_player_mem_write(player, SID_PLAYER_PARK_ADDR + 2u,
+                                 (uint8_t)(SID_PLAYER_PARK_ADDR >> 8));
+            sid_cpu_get_state(player->cpu, &state);
+            state.pc = SID_PLAYER_PARK_ADDR;
+            sid_cpu_set_state(player->cpu, &state);
             return 0;
         }
         if (state.pc == end) {
@@ -509,6 +525,14 @@ static int sid_player_call_init(struct sid_player *player, size_t subtune)
     player->active_subtune = tune;
     player->play_stub_end = sid_player_write_play_stub(player);
     player->play_ready = true;
+
+    /* RSID tunes are always driven by CIA hardware IRQs: the init routine
+       configures CIA Timer A and sets either $0314/$0315 (via kernal) or
+       $FFFE/$FFFF in base RAM.  The CPU handles those IRQs automatically
+       inside sid_execution_step_cycles.  Calling the play stub manually
+       here would double every note. */
+    player->rsid_via_cia = (player->metadata.type == SID_TUNE_TYPE_RSID);
+
     return 0;
 }
 
@@ -557,17 +581,23 @@ static void sid_player_run_cycles(struct sid_player *player, uint32_t cycles)
     player->play_cycle_accumulator += cycles;
     player->elapsed_cycles += cycles;
 
-    while (player->play_ready && player->play_interval_cycles > 0.0 &&
-           player->play_cycle_accumulator >= player->play_interval_cycles) {
-        uint32_t consumed = sid_player_call_play(player);
-        if (consumed == 0) {
-            break;
+    /* RSID tunes are always CIA-driven: init set up the CIA timer and the
+       hardware IRQ handler.  sid_execution_step_cycles already triggered
+       those IRQs above, so calling the play stub again would double speed.
+       PSID tunes have no CIA timer; drive them manually from the header. */
+    if (!player->rsid_via_cia) {
+        while (player->play_ready && player->play_interval_cycles > 0.0 &&
+               player->play_cycle_accumulator >= player->play_interval_cycles) {
+            uint32_t consumed = sid_player_call_play(player);
+            if (consumed == 0) {
+                break;
+            }
+            player->play_cycle_accumulator -= player->play_interval_cycles;
+            if (player->play_cycle_accumulator < 0.0) {
+                player->play_cycle_accumulator = 0.0;
+            }
+            player->play_cycle_accumulator += consumed;
         }
-        player->play_cycle_accumulator -= player->play_interval_cycles;
-        if (player->play_cycle_accumulator < 0.0) {
-            player->play_cycle_accumulator = 0.0;
-        }
-        player->play_cycle_accumulator += consumed;
     }
 
     sid_player_record_cycles(player, cycles);
@@ -701,6 +731,7 @@ int sid_player_create(const struct sid_player_config *config, struct sid_player 
     player->play_stub_start = SID_PLAYER_PLAY_STUB_ADDR;
     player->play_stub_end = SID_PLAYER_PLAY_STUB_ADDR;
     player->active_subtune = 0;
+    player->rsid_via_cia = false;
     player->last_poll_ns = 0;
     player->monitor_cycles_accumulated = 0;
     player->monitor_last_ns = 0;
@@ -923,6 +954,7 @@ static int sid_player_prepare_loaded_subtune(struct sid_player *player, size_t s
     player->monitor_last_ns = 0;
     player->monitor_cycles_per_second = 0.0;
     player->last_frame_cycles = 0.0;
+    player->rsid_via_cia = false;
     for (size_t i = 0; i < SID_SID_VOICE_COUNT; ++i) {
         player->voice_levels[i] = 0.0;
     }
