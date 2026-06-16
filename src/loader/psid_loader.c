@@ -81,18 +81,20 @@ int psid_load_metadata(const char *path, struct sid_tune_metadata *out_metadata)
     out_metadata->speed_flags = read_be32(cursor);
     cursor += 4;
 
-    out_metadata->flags = read_be16(cursor);
-    cursor += 2;
-    out_metadata->relocation_start_page = *cursor++;
-    out_metadata->relocation_page_count = *cursor++;
-    cursor += 2; /* reserved */
-    out_metadata->relocatable = out_metadata->relocation_page_count != 0;
-
     copy_string_field(out_metadata->title, sizeof(out_metadata->title), cursor, 32);
     cursor += 32;
     copy_string_field(out_metadata->author, sizeof(out_metadata->author), cursor, 32);
     cursor += 32;
     copy_string_field(out_metadata->released, sizeof(out_metadata->released), cursor, 32);
+    cursor += 32; /* cursor now at offset +118 */
+
+    if (out_metadata->version >= 2) {
+        out_metadata->flags = read_be16(cursor);
+        cursor += 2;
+        out_metadata->relocation_start_page = *cursor++;
+        out_metadata->relocation_page_count = *cursor++;
+        out_metadata->relocatable = out_metadata->relocation_page_count != 0;
+    }
 
     if (out_metadata->songs == 0) {
         out_metadata->songs = 1;

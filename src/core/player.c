@@ -356,10 +356,49 @@ static uint16_t sid_player_write_init_stub(struct sid_player *player, uint8_t su
 static uint16_t sid_player_write_play_stub(struct sid_player *player)
 {
     uint16_t addr = SID_PLAYER_PLAY_STUB_ADDR;
-    sid_player_mem_write(player, addr++, 0x20); /* JSR play */
-    sid_player_mem_write(player, addr++, (uint8_t)(player->metadata.play_address & 0xFFu));
-    sid_player_mem_write(player, addr++, (uint8_t)(player->metadata.play_address >> 8));
-    sid_player_mem_write(player, addr++, 0x60); /* RTS */
+    uint16_t play_addr = player->metadata.play_address;
+
+    if (player->metadata.type == SID_TUNE_TYPE_RSID) {
+        /* RSID files always have play_address=0 in the header; the actual
+           play routine is installed at the user IRQ vector $0314/$0315 by
+           the tune's init code. */
+        if (play_addr == 0) {
+            play_addr = (uint16_t)(sid_player_mem_read(player, 0x0314u) |
+                                   ((uint16_t)sid_player_mem_read(player, 0x0315u) << 8));
+        }
+
+        /* RSID play routines return via RTI, not RTS.  Push a fake IRQ
+           frame (return-PC + status) so RTI unwinds to our RTS sentinel.
+           Layout ($FFEC, 12 bytes):
+             A9 hi   LDA #hi(done)
+             48      PHA
+             A9 lo   LDA #lo(done)
+             48      PHA
+             08      PHP
+             78      SEI
+             4C lo hi JMP play_addr
+             60      RTS  <- done / runner sentinel
+        */
+        uint16_t done_addr = (uint16_t)(addr + 11u);
+        sid_player_mem_write(player, addr++, 0xA9u);
+        sid_player_mem_write(player, addr++, (uint8_t)(done_addr >> 8));
+        sid_player_mem_write(player, addr++, 0x48u); /* PHA */
+        sid_player_mem_write(player, addr++, 0xA9u);
+        sid_player_mem_write(player, addr++, (uint8_t)(done_addr & 0xFFu));
+        sid_player_mem_write(player, addr++, 0x48u); /* PHA */
+        sid_player_mem_write(player, addr++, 0x08u); /* PHP */
+        sid_player_mem_write(player, addr++, 0x78u); /* SEI */
+        sid_player_mem_write(player, addr++, 0x4Cu); /* JMP abs */
+        sid_player_mem_write(player, addr++, (uint8_t)(play_addr & 0xFFu));
+        sid_player_mem_write(player, addr++, (uint8_t)(play_addr >> 8));
+        sid_player_mem_write(player, addr++, 0x60u); /* RTS (done) */
+    } else {
+        sid_player_mem_write(player, addr++, 0x20); /* JSR play */
+        sid_player_mem_write(player, addr++, (uint8_t)(play_addr & 0xFFu));
+        sid_player_mem_write(player, addr++, (uint8_t)(play_addr >> 8));
+        sid_player_mem_write(player, addr++, 0x60); /* RTS */
+    }
+
     return addr;
 }
 
@@ -403,10 +442,24 @@ static int sid_player_call_init(struct sid_player *player, size_t subtune)
     player->init_stub_start = SID_PLAYER_INIT_STUB_ADDR;
     player->init_stub_end = sid_player_write_init_stub(player, tune);
 
-    if (sid_player_run_stub(player,
-                            player->init_stub_start,
-                            player->init_stub_end,
-                            SID_PLAYER_INIT_MAX_CYCLES) != 0) {
+    int rc = sid_player_run_stub(player,
+                                 player->init_stub_start,
+                                 player->init_stub_end,
+                                 SID_PLAYER_INIT_MAX_CYCLES);
+
+    if (rc != 0 && player->metadata.type == SID_TUNE_TYPE_RSID) {
+        /* RSID init routines often call kernal ROM functions.  Without ROM
+           loaded the CPU runs off into uninitialized RAM and never returns
+           to the stub.  If init still wrote the user IRQ vector ($0314/$0315)
+           we can recover: the play routine will be found there. */
+        uint16_t irq_vec = (uint16_t)(sid_player_mem_read(player, 0x0314u) |
+                                      ((uint16_t)sid_player_mem_read(player, 0x0315u) << 8));
+        if (irq_vec != 0) {
+            rc = 0;
+        }
+    }
+
+    if (rc != 0) {
         return -1;
     }
 
