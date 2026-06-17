@@ -17,6 +17,14 @@
 #define SID_TUI_SEARCH_MAX 128
 #define SID_TUI_STATUS_MAX 256
 
+/* ncurses color pair indices */
+#define SID_TUI_CP_NORMAL   1  /* green:   default list text         */
+#define SID_TUI_CP_SELECTED 2  /* black on cyan: cursor row          */
+#define SID_TUI_CP_PLAYING  3  /* yellow:  now-playing indicator     */
+#define SID_TUI_CP_LABEL    4  /* cyan:    info labels, header, bars */
+#define SID_TUI_CP_VALUE    5  /* white:   info values               */
+#define SID_TUI_CP_V3_BAR   6  /* magenta: voice 3 VU bar            */
+
 struct sid_tui_layout {
   int header_height;
   int header_style;
@@ -243,6 +251,58 @@ sid_tui_current_entry(const struct sid_tui *tui) {
   return sid_playlist_get(tui->config.playlist, filtered_index);
 }
 
+/* Returns the UTF-8 string for a horizontal sub-block of (eighths/8) width. */
+static const char *sid_tui_bar_subblock(int eighths) {
+  static const char *const tbl[] = {
+      " ", "\xe2\x96\x8f", "\xe2\x96\x8e", "\xe2\x96\x8d",
+      "\xe2\x96\x8c", "\xe2\x96\x8b", "\xe2\x96\x8a", "\xe2\x96\x89",
+      "\xe2\x96\x88"
+  };
+  if (eighths < 0) eighths = 0;
+  if (eighths > 8) eighths = 8;
+  return tbl[eighths];
+}
+
+/*
+ * Print one info-panel line with colored label/value split.
+ * The first ": " found acts as the divider: label is cyan, value is white.
+ */
+static void sid_tui_print_info_line(int row, int cols, bool colors,
+                                    const char *line) {
+  move(row, 0);
+  clrtoeol();
+  if (cols <= 0 || !line) {
+    return;
+  }
+  const char *sep = strstr(line, ": ");
+  if (!sep || !colors) {
+    mvaddnstr(row, 0, line, cols);
+    return;
+  }
+  int label_len = (int)(sep - line);
+  int remaining = cols;
+
+  attron(COLOR_PAIR(SID_TUI_CP_LABEL) | A_BOLD);
+  if (label_len > 0) {
+    int n = label_len < remaining ? label_len : remaining;
+    mvaddnstr(row, 0, line, n);
+    remaining -= n;
+  }
+  attroff(COLOR_PAIR(SID_TUI_CP_LABEL) | A_BOLD);
+
+  if (remaining >= 2) {
+    attron(A_DIM);
+    addnstr(": ", 2);
+    attroff(A_DIM);
+    remaining -= 2;
+  }
+  if (remaining > 0) {
+    attron(COLOR_PAIR(SID_TUI_CP_VALUE));
+    addnstr(sep + 2, remaining);
+    attroff(COLOR_PAIR(SID_TUI_CP_VALUE));
+  }
+}
+
 static void sid_tui_render_list(struct sid_tui *tui,
                                 const struct sid_tui_layout *layout, int cols) {
   if (!tui || !layout) {
@@ -268,14 +328,21 @@ static void sid_tui_render_list(struct sid_tui *tui,
     }
 
     bool selected = (idx == tui->focus);
+    const char *playing_path = tui->config.player
+        ? sid_player_current_path(tui->config.player) : NULL;
+    bool is_playing = playing_path && entry
+        && strcmp(playing_path, entry->path) == 0;
+
     if (selected) {
       if (tui->colors_enabled) {
-        attron(COLOR_PAIR(2));
+        attron(COLOR_PAIR(SID_TUI_CP_SELECTED));
       } else {
         attron(A_REVERSE);
       }
+    } else if (is_playing && tui->colors_enabled) {
+      attron(COLOR_PAIR(SID_TUI_CP_PLAYING) | A_BOLD);
     } else if (tui->colors_enabled) {
-      attron(COLOR_PAIR(1));
+      attron(COLOR_PAIR(SID_TUI_CP_NORMAL));
     }
 
     int name_width = cols - 6;
@@ -284,8 +351,9 @@ static void sid_tui_render_list(struct sid_tui *tui,
     }
 
     char line[1024];
-    snprintf(line, sizeof(line), " %-4zu %.*s", idx + 1, name_width,
-             entry->display_name);
+    snprintf(line, sizeof(line), "%c%-4zu %.*s",
+             is_playing ? '>' : ' ',
+             idx + 1, name_width, entry->display_name);
     int max_chars = cols;
     if (max_chars > (int)sizeof(line) - 1) {
       max_chars = (int)sizeof(line) - 1;
@@ -294,10 +362,12 @@ static void sid_tui_render_list(struct sid_tui *tui,
 
     if (selected) {
       if (tui->colors_enabled) {
-        attroff(COLOR_PAIR(2));
+        attroff(COLOR_PAIR(SID_TUI_CP_SELECTED));
       } else {
         attroff(A_REVERSE);
       }
+    } else if (is_playing && tui->colors_enabled) {
+      attroff(COLOR_PAIR(SID_TUI_CP_PLAYING) | A_BOLD);
     }
   }
 }
@@ -311,7 +381,9 @@ static void sid_tui_render_info(struct sid_tui *tui,
   int row = layout->info_start;
   const struct sid_playlist_entry *current = sid_tui_current_entry(tui);
 
+  if (tui->colors_enabled) { attron(COLOR_PAIR(SID_TUI_CP_LABEL) | A_DIM); }
   mvhline(row - 1, 0, ACS_HLINE, cols);
+  if (tui->colors_enabled) { attroff(COLOR_PAIR(SID_TUI_CP_LABEL) | A_DIM); }
 
   int printed = 0;
   const int available = layout->info_height;
@@ -527,16 +599,18 @@ static void sid_tui_render_info(struct sid_tui *tui,
   snprintf(line_status, sizeof(line_status), "Status  : %s", tui->status);
 
   const char *lines[] = {
-      line_title,  line_format,   line_status,   line_playback,
-      line_speed,  line_trace,    line_frame,    line_subtunes,
-      line_elapsed, line_timing,  line_clock,    line_cpu,
-      line_relocation, line_author, line_released, line_file,
-      line_search,
+      line_title,      line_author,   line_released,
+      line_playback,   line_elapsed,  line_subtunes,
+      line_timing,     line_clock,
+      line_status,
+      line_format,     line_cpu,      line_frame,
+      line_relocation, line_search,
+      line_trace,      line_speed,    line_file,
   };
 
   size_t line_count = sizeof(lines) / sizeof(lines[0]);
   for (size_t i = 0; i < line_count && printed < available; ++i) {
-    sid_tui_print_line(row + printed, cols, lines[i]);
+    sid_tui_print_info_line(row + printed, cols, tui->colors_enabled, lines[i]);
     printed++;
   }
   while (printed < available) {
@@ -682,8 +756,12 @@ static void sid_tui_render_animation(struct sid_tui *tui,
     return;
   }
 
+  bool colors = tui->colors_enabled;
   int start = layout->anim_start;
+
+  if (colors) { attron(COLOR_PAIR(SID_TUI_CP_LABEL) | A_DIM); }
   mvhline(start - 1, 0, ACS_HLINE, cols);
+  if (colors) { attroff(COLOR_PAIR(SID_TUI_CP_LABEL) | A_DIM); }
 
   struct sid_player *player = tui->config.player;
   size_t voice_count = 0;
@@ -691,23 +769,26 @@ static void sid_tui_render_animation(struct sid_tui *tui,
   double mix_level = sid_player_mix_level(player);
   bool fast = player && sid_player_fast_forwarding(player);
 
-  char header[128];
-  if (player && levels) {
-    snprintf(header, sizeof(header), "Visualizer%s", fast ? " [FAST]" : "");
-  } else {
-    snprintf(header, sizeof(header), "Visualizer (loading)");
-  }
-  sid_tui_print_line(start, cols, header);
+  move(start, 0);
+  clrtoeol();
+  if (colors) { attron(COLOR_PAIR(SID_TUI_CP_LABEL) | A_BOLD); }
+  addstr(fast ? "VOICES  [FAST]" : "VOICES");
+  if (colors) { attroff(COLOR_PAIR(SID_TUI_CP_LABEL) | A_BOLD); }
 
   int rows_available = layout->anim_height - 1;
   if (rows_available <= 0) {
     return;
   }
 
-  int required_rows = (int)voice_count + 1; /* voices + mix */
+  int required_rows = (int)voice_count + 1;
   if (required_rows > rows_available) {
     required_rows = rows_available;
   }
+
+  /* Voice bar colors: V1=cyan, V2=yellow, V3=magenta, mix=green */
+  static const int bar_pairs[] = {
+      SID_TUI_CP_LABEL, SID_TUI_CP_PLAYING, SID_TUI_CP_V3_BAR
+  };
 
   for (int i = 0; i < rows_available; ++i) {
     int row = start + 1 + i;
@@ -721,37 +802,63 @@ static void sid_tui_render_animation(struct sid_tui *tui,
     bool is_mix = (i >= (int)voice_count);
     double value = is_mix ? mix_level : levels[i];
     double magnitude = fabs(value);
-    if (magnitude > 1.0) {
+    if (isnan(magnitude)) {
+      magnitude = 0.0;
+    } else if (magnitude > 1.0) {
       magnitude = 1.0;
     }
 
-    char label[32];
+    char label[24];
     if (is_mix) {
-      snprintf(label, sizeof(label), "Mix %6.2f ", value);
+      snprintf(label, sizeof(label), "MX %+6.2f ", value);
     } else {
-      snprintf(label, sizeof(label), "V%u %6.2f ", (unsigned)(i + 1), value);
+      snprintf(label, sizeof(label), "V%d %+6.2f ", i + 1, value);
     }
-
     int label_len = (int)strlen(label);
-    int bar_start_col = label_len;
-    int bar_width = cols - bar_start_col - 1;
+    int bar_width = cols - label_len;
     if (bar_width < 0) {
       bar_width = 0;
     }
 
-    int filled = (int)(magnitude * (double)bar_width + 0.5);
-    if (filled > bar_width) {
-      filled = bar_width;
+    if (colors) { attron(A_DIM); }
+    mvaddnstr(row, 0, label, label_len);
+    if (colors) { attroff(A_DIM); }
+
+    if (bar_width == 0) {
+      continue;
     }
 
-    mvaddnstr(row, 0, label, cols);
+    int bar_pair = SID_TUI_CP_NORMAL;
+    if (colors) {
+      bar_pair = is_mix ? SID_TUI_CP_NORMAL
+                        : (i < 3 ? bar_pairs[i] : SID_TUI_CP_NORMAL);
+      attron(COLOR_PAIR(bar_pair));
+    }
+
+    double filled_exact = magnitude * (double)bar_width;
+    int filled_full = (int)filled_exact;
+    int partial = (int)((filled_exact - (double)filled_full) * 8.0);
+    if (partial >= 8) {
+      filled_full++;
+      partial = 0;
+    }
+    if (filled_full > bar_width) {
+      filled_full = bar_width;
+    }
+
+    move(row, label_len);
     for (int j = 0; j < bar_width; ++j) {
-      int col = bar_start_col + j;
-      if (col >= cols) {
-        break;
+      if (j < filled_full) {
+        addstr("\xe2\x96\x88"); /* full block U+2588 */
+      } else if (j == filled_full && partial > 0) {
+        addstr(sid_tui_bar_subblock(partial));
+      } else {
+        addch(' ');
       }
-      chtype ch = (j < filled) ? ACS_BLOCK : ' ';
-      mvaddch(row, col, ch);
+    }
+
+    if (colors) {
+      attroff(COLOR_PAIR(bar_pair));
     }
   }
 }
@@ -759,23 +866,58 @@ static void sid_tui_render_animation(struct sid_tui *tui,
 static void sid_tui_render_footer(struct sid_tui *tui,
                                   const struct sid_tui_layout *layout,
                                   int cols) {
-  (void)tui;
   if (!layout) {
     return;
   }
+  bool colors = tui && tui->colors_enabled;
 
+  if (colors) { attron(COLOR_PAIR(SID_TUI_CP_LABEL) | A_DIM); }
   mvhline(layout->footer_row - 1, 0, ACS_HLINE, cols);
-  sid_tui_print_line(
-      layout->footer_row, cols,
-      "[Arrows] Navigate  [Enter/Space] Play/Pause  [< > or Left/Right] "
-      "Subtune  [F] Fast  [R] Restart  [T] Trace  [Bksp] Clear  [q] Quit");
+  if (colors) { attroff(COLOR_PAIR(SID_TUI_CP_LABEL) | A_DIM); }
+
+  /* Render footer with [key] highlighted in yellow, descriptions dimmed. */
+  static const char *text =
+      "[Arrows] Navigate  [Enter/Space] Play/Pause  [</> ] Subtune"
+      "  [F] Fast  [R] Restart  [T] Trace  [Bksp] Clear  [q] Quit";
+
+  move(layout->footer_row, 0);
+  clrtoeol();
+
+  const char *p = text;
+  while (*p) {
+    if (getcurx(stdscr) >= cols - 1) {
+      break;
+    }
+    if (*p == '[') {
+      const char *end = strchr(p + 1, ']');
+      if (end) {
+        if (colors) { attron(COLOR_PAIR(SID_TUI_CP_PLAYING) | A_BOLD); }
+        for (const char *q = p; q <= end; q++) {
+          addch((unsigned char)*q);
+        }
+        if (colors) { attroff(COLOR_PAIR(SID_TUI_CP_PLAYING) | A_BOLD); }
+        p = end + 1;
+        continue;
+      }
+    }
+    /* Non-bracket text: find next '[' and print as a dim block */
+    const char *seg_start = p;
+    while (*p && *p != '[') {
+      p++;
+    }
+    if (colors) { attron(A_DIM); }
+    addnstr(seg_start, (int)(p - seg_start));
+    if (colors) { attroff(A_DIM); }
+  }
 }
 
-static void sid_tui_render_header(const struct sid_tui_layout *layout,
+static void sid_tui_render_header(struct sid_tui *tui,
+                                  const struct sid_tui_layout *layout,
                                   int cols) {
   if (!layout || layout->header_height <= 0) {
     return;
   }
+  bool colors = tui && tui->colors_enabled;
 
   static const char *banner_large[] = {
 
@@ -812,7 +954,18 @@ static void sid_tui_render_header(const struct sid_tui_layout *layout,
   }
 
   for (size_t i = 0; i < lines && (int)i < layout->header_height; ++i) {
+    bool is_last = (i == lines - 1);
+    if (colors) {
+      if (is_last) {
+        attrset(COLOR_PAIR(SID_TUI_CP_NORMAL) | A_DIM);
+      } else {
+        attrset(COLOR_PAIR(SID_TUI_CP_LABEL) | A_BOLD);
+      }
+    }
     sid_tui_print_line((int)i, cols, "%s", banner[i]);
+  }
+  if (colors) {
+    attrset(COLOR_PAIR(SID_TUI_CP_NORMAL));
   }
 }
 
@@ -825,36 +978,64 @@ static void sid_tui_render(struct sid_tui *tui,
   erase();
 
   if (tui->colors_enabled) {
-    attrset(COLOR_PAIR(1));
+    attrset(COLOR_PAIR(SID_TUI_CP_NORMAL));
   } else {
     attrset(A_NORMAL);
   }
 
-  sid_tui_render_header(layout, cols);
+  sid_tui_render_header(tui, layout, cols);
   if (tui->colors_enabled) {
-    attrset(COLOR_PAIR(1));
+    attrset(COLOR_PAIR(SID_TUI_CP_NORMAL));
   } else {
     attrset(A_NORMAL);
   }
 
-  sid_tui_print_line(layout->search_row, cols, "Search: %s", tui->search);
+  /* Search row */
+  {
+    move(layout->search_row, 0);
+    clrtoeol();
+    if (tui->colors_enabled) { attron(COLOR_PAIR(SID_TUI_CP_LABEL) | A_BOLD); }
+    addstr("Search");
+    if (tui->colors_enabled) {
+      attroff(COLOR_PAIR(SID_TUI_CP_LABEL) | A_BOLD);
+      attron(A_DIM);
+    }
+    addstr(": ");
+    if (tui->colors_enabled) {
+      attroff(A_DIM);
+      attron(COLOR_PAIR(SID_TUI_CP_VALUE));
+    }
+    if (tui->search[0] != '\0') {
+      addnstr(tui->search, cols - 10);
+      if (tui->colors_enabled) {
+        attroff(COLOR_PAIR(SID_TUI_CP_VALUE));
+        attron(COLOR_PAIR(SID_TUI_CP_PLAYING) | A_BOLD);
+      }
+      addch('|');
+    } else {
+      if (tui->colors_enabled) { attroff(COLOR_PAIR(SID_TUI_CP_VALUE)); attron(A_DIM); }
+      addch('_');
+    }
+    if (tui->colors_enabled) { attrset(COLOR_PAIR(SID_TUI_CP_NORMAL)); }
+  }
+
   sid_tui_render_list(tui, layout, cols);
 
   if (tui->colors_enabled) {
-    attrset(COLOR_PAIR(1));
+    attrset(COLOR_PAIR(SID_TUI_CP_NORMAL));
   } else {
     attrset(A_NORMAL);
   }
 
   sid_tui_render_info(tui, layout, cols);
   if (tui->colors_enabled) {
-    attrset(COLOR_PAIR(1));
+    attrset(COLOR_PAIR(SID_TUI_CP_NORMAL));
   } else {
     attrset(A_NORMAL);
   }
   sid_tui_render_animation(tui, layout, cols);
   if (tui->colors_enabled) {
-    attrset(COLOR_PAIR(1));
+    attrset(COLOR_PAIR(SID_TUI_CP_NORMAL));
   } else {
     attrset(A_NORMAL);
   }
@@ -1119,8 +1300,12 @@ int sid_tui_run(struct sid_tui *tui) {
 #ifdef NCURSES_VERSION
     use_default_colors();
 #endif
-    init_pair(1, COLOR_GREEN, COLOR_BLACK);
-    init_pair(2, COLOR_BLACK, COLOR_GREEN);
+    init_pair(SID_TUI_CP_NORMAL,   COLOR_GREEN,   -1);
+    init_pair(SID_TUI_CP_SELECTED, COLOR_BLACK,   COLOR_CYAN);
+    init_pair(SID_TUI_CP_PLAYING,  COLOR_YELLOW,  -1);
+    init_pair(SID_TUI_CP_LABEL,    COLOR_CYAN,    -1);
+    init_pair(SID_TUI_CP_VALUE,    COLOR_WHITE,   -1);
+    init_pair(SID_TUI_CP_V3_BAR,   COLOR_MAGENTA, -1);
   } else {
     tui->colors_enabled = false;
   }
