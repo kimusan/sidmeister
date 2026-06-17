@@ -429,6 +429,9 @@ static void sid_sidchip_update_filter(struct sid_sidchip *sid)
         freq = sid->sample_rate * 0.48;
     }
     double f = 2.0 * sin(M_PI * freq / sid->sample_rate);
+    if (f > 1.8) {
+        f = 1.8;
+    }
     sid->filter_f = f;
 
     uint8_t res = (sid->filter_res_filt >> 4) & 0x0Fu;
@@ -441,6 +444,8 @@ static double sid_sidchip_process_filter(struct sid_sidchip *sid, double input)
     double bp = sid->filter_bp_state + sid->filter_f * hp;
     double lp = sid->filter_lp_state + sid->filter_f * bp;
 
+    if (bp > 2.0) { bp = 2.0; } else if (bp < -2.0) { bp = -2.0; }
+    if (lp > 2.0) { lp = 2.0; } else if (lp < -2.0) { lp = -2.0; }
     sid->filter_bp_state = bp;
     sid->filter_lp_state = lp;
     sid->filter_hp_state = hp;

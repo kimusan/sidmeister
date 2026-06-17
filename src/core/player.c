@@ -931,6 +931,22 @@ static int sid_player_prepare_loaded_subtune(struct sid_player *player, size_t s
 
     bool use_cia = false;
     double speed_hz = sid_player_subtune_speed_hz(player, subtune, &use_cia);
+
+    /* RSID tunes rely on CIA1 being pre-configured at the VBL rate, exactly
+       as the C64 kernal's IOINIT does before any game code runs.  The tune's
+       own init routine normally only hooks $0314/$0315 (and possibly $0318)
+       without touching CIA1 registers.  Without this, CIA1 never fires and
+       the IRQ-driven play routine at $0314 is never called. */
+    if (player->metadata.type == SID_TUNE_TYPE_RSID && player->cia1
+            && player->clock_hz > 0) {
+        double fps = speed_hz > 0.0 ? speed_hz : 50.0;
+        uint16_t latch = (uint16_t)((double)player->clock_hz / fps);
+        if (latch == 0) { latch = 1; }
+        sid_cia_write(player->cia1, 0x04u, (uint8_t)(latch & 0xFFu));
+        sid_cia_write(player->cia1, 0x05u, (uint8_t)(latch >> 8));
+        sid_cia_write(player->cia1, 0x0Eu, 0x11u); /* CRA: force-load + start, continuous */
+        sid_cia_write(player->cia1, 0x0Du, 0x81u); /* ICR: enable Timer A interrupt */
+    }
     if (speed_hz <= 0.0) {
         speed_hz = 50.0;
     }

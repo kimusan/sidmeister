@@ -21,6 +21,15 @@ struct sid_execution_context {
     double cycles_per_second;
     sid_execution_trace_fn trace_callback;
     void *trace_context;
+    /* CIA2 drives /NMI (edge-triggered).  Track previous pending state so we
+       only fire once per rising edge, not once per instruction cycle. */
+    bool cia2_nmi_line;
+
+    /* VIC raster interrupt: fires once per frame (50/60 Hz).
+       $D01A bit 0 enables it; $D019 bit 0 is the status/ack register. */
+    bool vic_irq_pending;
+    uint32_t vic_cycle_acc;
+    uint32_t vic_cycles_per_frame;
 };
 
 static uint64_t sid_execution_now_ns(void)
@@ -80,8 +89,13 @@ static void sid_execution_refresh_derived(struct sid_execution_context *ctx)
     ctx->frames_per_second = fps;
     if (ctx->config.clock_hz == 0) {
         ctx->cycles_per_frame = 0.0;
+        ctx->vic_cycles_per_frame = 0;
     } else {
         ctx->cycles_per_frame = (double)ctx->config.clock_hz / ctx->frames_per_second;
+        ctx->vic_cycles_per_frame = (uint32_t)(ctx->cycles_per_frame);
+        if (ctx->vic_cycles_per_frame == 0) {
+            ctx->vic_cycles_per_frame = 1;
+        }
     }
 }
 
@@ -137,6 +151,9 @@ void sid_execution_reset(struct sid_execution_context *ctx)
     ctx->monitor_last_ns = 0;
     ctx->cycles_per_second = 0.0;
     ctx->frame_cycle_accumulator = 0.0;
+    ctx->cia2_nmi_line = false;
+    ctx->vic_irq_pending = false;
+    ctx->vic_cycle_acc = 0;
 }
 
 uint32_t sid_execution_step_instruction(struct sid_execution_context *ctx)
@@ -177,15 +194,54 @@ uint32_t sid_execution_step_instruction(struct sid_execution_context *ctx)
     if (ctx->config.cia1 && sid_cia_irq_pending(ctx->config.cia1)) {
         irq_active = true;
     }
-    if (ctx->config.cia2 && sid_cia_irq_pending(ctx->config.cia2)) {
-        irq_active = true;
+
+    /* VIC raster → /IRQ.  Advance the frame counter; fire when the raster
+       period elapses and $D01A bit 0 is set.  Pending stays high until the
+       handler clears $D019 bit 0 (write-1-to-clear on real hardware; here
+       we check the RAM copy). */
+    if (ctx->vic_cycles_per_frame > 0) {
+        ctx->vic_cycle_acc += consumed;
+        if (ctx->vic_cycle_acc >= ctx->vic_cycles_per_frame) {
+            ctx->vic_cycle_acc -= ctx->vic_cycles_per_frame;
+            uint8_t d01a = ctx->config.memory
+                ? sid_memory_read(ctx->config.memory, 0xD01Au) : 0u;
+            if ((d01a & 0x01u) && !ctx->vic_irq_pending) {
+                ctx->vic_irq_pending = true;
+                /* Write the raster IRQ status into the VIC status register
+                   in RAM so the handler's ASL/STA $D019 ack is detected. */
+                if (ctx->config.memory) {
+                    sid_memory_write(ctx->config.memory, 0xD019u, 0x81u);
+                }
+            }
+        }
+    }
+    if (ctx->vic_irq_pending) {
+        uint8_t d019 = ctx->config.memory
+            ? sid_memory_read(ctx->config.memory, 0xD019u) : 0x01u;
+        if (d019 & 0x01u) {
+            irq_active = true;
+        } else {
+            ctx->vic_irq_pending = false;
+        }
     }
 
+    /* CIA1 + VIC → /IRQ (level-triggered). */
     if (irq_active) {
         sid_cpu_request_irq(ctx->config.cpu);
     } else {
         sid_cpu_clear_irq(ctx->config.cpu);
     }
+
+    /* CIA2 → /NMI (edge-triggered on real hardware).  Fire once on the
+       rising edge of the CIA2 interrupt signal; do not re-fire while the
+       line stays high.  The NMI handler is expected to read $DD0D to
+       clear CIA2's interrupt_status and let the line fall before the
+       next timer underflow raises it again. */
+    bool cia2_active = ctx->config.cia2 && sid_cia_irq_pending(ctx->config.cia2);
+    if (cia2_active && !ctx->cia2_nmi_line) {
+        sid_execution_request_nmi(ctx);
+    }
+    ctx->cia2_nmi_line = cia2_active;
 
     sid_execution_update_cycles(ctx, consumed);
 
