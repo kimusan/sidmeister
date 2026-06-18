@@ -155,12 +155,15 @@ static void sid_tui_compute_layout(int rows, int cols,
 
   layout->header_height = 0;
   layout->header_style = 0;
-  if (cols >= 100 && rows >= 26) {
+  if (cols >= 97 && rows >= 26) {
     layout->header_style = 2;
     layout->header_height = 9;
-  } else if (cols >= 62 && rows >= 22) {
+  } else if (cols >= 69 && rows >= 18) {
     layout->header_style = 1;
-    layout->header_height = 9;
+    layout->header_height = 6;
+  } else if (cols >= 24 && rows >= 16) {
+    layout->header_style = 3;
+    layout->header_height = 4;
   }
 
   int info_height = (rows >= 30) ? 12 : (rows >= 24 ? 10 : 6);
@@ -230,15 +233,7 @@ static void sid_tui_print_line(int row, int cols, const char *fmt, ...) {
   vsnprintf(buffer, sizeof(buffer), fmt, args);
   va_end(args);
 
-  int max_chars = cols;
-  if (max_chars > (int)sizeof(buffer) - 1) {
-    max_chars = (int)sizeof(buffer) - 1;
-  }
-  if (max_chars <= 0) {
-    return;
-  }
-
-  mvaddnstr(row, 0, buffer, max_chars);
+  mvaddstr(row, 0, buffer);
 }
 
 static const struct sid_playlist_entry *
@@ -932,12 +927,18 @@ static void sid_tui_render_header(struct sid_tui *tui,
 [8]="____________________________________________________________________________________KIM_________"};
 
   static const char *banner_small[] = {
-      " ____  _     _ ____  __  __ _____ _ _____ _____ ____  _____",
-      "/ ___|| |   | |  _ \\|  \\  \\_   _| | ____|_   _/ __ \\|  __ \\",
-      "\\___ \\| | | | |  _ <| |\\/| | | | | |  _|   | || |  | | |  | |",
-      " ___) | |_| | | |_) | |  | |_| |_| | |___  | || |__| | |__| |",
-      "|____/ \\___/|_|____/|_|  |_|_____|_|_____|_____|____/|____/ ",
-      "                                                             "};
+      "  _________.__    .___ _____         .__          __                ",
+      " /   _____/|__| __| _//     \\   ____ |__| _______/  |_  ___________ ",
+      " \\_____  \\ |  |/ __ |/  \\ /  \\_/ __ \\|  |/  ___/\\   __\\/ __ \\_  __ \\",
+      " /        \\|  / /_/ /    Y    \\  ___/|  |\\___ \\  |  | \\  ___/|  | \\/",
+      "/_______  /|__\\____ \\____|__  /\\___  >__/____  > |__|  \\___  >__|   ",
+      "        \\/         \\/       \\/     \\/        \\/            \\/       "};
+
+  static const char *banner_micro[] = {
+      " +---------------------+",
+      " |  >> SIDMEISTER <<   |",
+      " |    C64 .sid music   |",
+      " +---------------------+"};
 
   const char **banner = NULL;
   size_t lines = 0;
@@ -947,6 +948,9 @@ static void sid_tui_render_header(struct sid_tui *tui,
   } else if (layout->header_style == 1) {
     banner = banner_small;
     lines = sizeof(banner_small) / sizeof(banner_small[0]);
+  } else if (layout->header_style == 3) {
+    banner = banner_micro;
+    lines = sizeof(banner_micro) / sizeof(banner_micro[0]);
   }
 
   if (!banner) {
@@ -954,7 +958,7 @@ static void sid_tui_render_header(struct sid_tui *tui,
   }
 
   for (size_t i = 0; i < lines && (int)i < layout->header_height; ++i) {
-    bool is_last = (i == lines - 1);
+    bool is_last = (i == lines - 1) && layout->header_style == 2;
     if (colors) {
       if (is_last) {
         attrset(COLOR_PAIR(SID_TUI_CP_NORMAL) | A_DIM);
@@ -1213,7 +1217,7 @@ static void sid_tui_handle_character(struct sid_tui *tui, int ch,
                        "Use text input to filter titles. Backspace clears.");
     break;
   case KEY_RESIZE:
-    /* Res handled in main loop. */
+    clearok(stdscr, TRUE);
     break;
   default:
     break;
